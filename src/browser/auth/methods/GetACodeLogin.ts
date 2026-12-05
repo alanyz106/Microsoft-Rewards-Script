@@ -1,11 +1,17 @@
 import type { Page } from 'patchright'
 import type { MicrosoftRewardsBot } from '../../../index'
+import type { Account } from '../../../interface/Account'
 import fs from 'fs'
 import { getErrorMessage, getSubtitleMessage, promptInput } from './LoginUtils'
 
 export class CodeLogin {
     private readonly textInputSelector = '[data-testid="codeInputWrapper"]'
     private readonly secondairyInputSelector = 'input[id="otc-confirmation-input"], input[name="otc"]'
+    // 新版 Fluent UI「Verify your email / Enter your code」页面：
+    // 先要填**完整**辅助邮箱地址（只填本地部分会报 "That doesn't match the alternate email"），
+    // 点 Send code 后出现 6 个独立单框 #codeEntry-0…5
+    private readonly verifyEmailInput = '#proof-confirmation-email-input'
+    private readonly fluentPrimaryButton = 'button[data-testid="primaryButton"]'
     private readonly maxManualSeconds = 60
     private readonly maxManualAttempts = 5
     // 可选：无人值守试运行时，由外部把微软邮箱验证码写入该文件（不设置则完全走原来的 stdin 交互）
@@ -83,6 +89,19 @@ export class CodeLogin {
                 return true
             }
 
+            // 新版 Fluent UI「Enter your code」是 6 个独立单框 #codeEntry-0…5，
+            // 没有 codeInputWrapper / otc 输入框。点第一个框后 keyboard.type 会自动逐格跳转。
+            const firstCell = await page
+                .waitForSelector('#codeEntry-0, [data-testid="codeEntry"] input', { state: 'visible', timeout: 800 })
+                .catch(() => null)
+            if (firstCell) {
+                await firstCell.click().catch(() => {})
+                await this.bot.utils.wait(200)
+                await page.keyboard.type(code, { delay: 80 })
+                this.bot.logger.info(this.bot.isMobile, 'LOGIN-CODE', 'Filled 6-cell code input (6 digits)')
+                return true
+            }
+
             const secondairyInput = await page.$(this.secondairyInputSelector)
             if (secondairyInput) {
                 await page.keyboard.type(code, { delay: 50 })
@@ -102,7 +121,7 @@ export class CodeLogin {
         }
     }
 
-    async handle(page: Page): Promise<void> {
+    async handle(page: Page, account?: Account): Promise<void> {
         try {
             this.bot.logger.info(this.bot.isMobile, 'LOGIN-CODE', 'Code login authentication requested')
 
@@ -111,6 +130,49 @@ export class CodeLogin {
                 this.bot.logger.info(this.bot.isMobile, 'LOGIN-CODE', `Page message: "${emailMessage}"`)
             } else {
                 this.bot.logger.warn(this.bot.isMobile, 'LOGIN-CODE', 'Unable to retrieve email code destination')
+            }
+
+            // 新版 Fluent UI「Verify your email」页：先填完整辅助邮箱再点 Send code，
+            // 否则会一直停在同一个页面等不到验证码。
+            const needsEmailFirst = await page
+                .waitForSelector(this.verifyEmailInput, { state: 'visible', timeout: 800 })
+                .then(() => true)
+                .catch(() => false)
+            if (needsEmailFirst) {
+                const recovery = (account?.recoveryEmail ?? '').trim()
+                if (!recovery) {
+                    this.bot.logger.error(
+                        this.bot.isMobile,
+                        'LOGIN-CODE',
+                        '页面要求填写辅助邮箱，但账号未配置 RECOVERY_EMAIL'
+                    )
+                    throw new Error('Recovery email required but not configured')
+                }
+                const filled = await page
+                    .locator(this.verifyEmailInput)
+                    .fill(recovery)
+                    .then(() => true)
+                    .catch(() => false)
+                this.bot.logger.info(
+                    this.bot.isMobile,
+                    'LOGIN-CODE',
+                    `已填入辅助邮箱（完整地址）: ${filled} | 域名=@${recovery.split('@')[1] ?? '?'}`
+                )
+                await this.bot.utils.wait(500)
+                await page
+                    .locator(this.fluentPrimaryButton)
+                    .click({ force: true, timeout: 5000 })
+                    .catch(() => {})
+                this.bot.logger.info(this.bot.isMobile, 'LOGIN-CODE', '"Send code" 已点击，等待验证码输入框')
+                await page.waitForLoadState('networkidle', { timeout: 10000 }).catch(() => {})
+                await page
+                    .waitForSelector('#codeEntry-0, [data-testid="codeInputWrapper"]', {
+                        state: 'visible',
+                        timeout: 20000
+                    })
+                    .catch(() => {
+                        this.bot.logger.warn(this.bot.isMobile, 'LOGIN-CODE', '验证码输入框未在 20s 内出现')
+                    })
             }
 
             for (let attempt = 1; attempt <= this.maxManualAttempts; attempt++) {

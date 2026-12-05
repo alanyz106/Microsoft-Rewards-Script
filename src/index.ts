@@ -1326,9 +1326,14 @@ async function main(): Promise<void> {
     }
 }
 
-main().catch(async error => {
-    const tmpBot = new MicrosoftRewardsBot()
-    tmpBot.logger.error('main', 'MAIN-ERROR', error as Error)
-    await flushAllWebhooks()
-    process.exit(1)
-})
+// 只有直接 `node dist/index.js` 运行时才自动跑全量任务。
+// 被 require 时（如 .dev/create-desktop-session.js 复用 Browser/Login 单独补桌面会话）
+// 不能顺手把整个账号任务跑一遍。
+if (require.main === module) {
+    main().catch(async error => {
+        const tmpBot = new MicrosoftRewardsBot()
+        tmpBot.logger.error('main', 'MAIN-ERROR', error as Error)
+        await flushAllWebhooks()
+        process.exit(1)
+    })
+}

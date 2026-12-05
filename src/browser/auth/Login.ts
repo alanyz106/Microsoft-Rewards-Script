@@ -8,6 +8,7 @@ import { PasswordlessLogin } from './methods/PasswordlessLogin'
 import { TotpLogin } from './methods/Totp2FALogin'
 import { CodeLogin } from './methods/GetACodeLogin'
 import { RecoveryLogin } from './methods/RecoveryEmailLogin'
+import { IdentityConfirmLogin } from './methods/IdentityConfirmLogin'
 
 import type { Account } from '../../interface/Account'
 
@@ -29,6 +30,7 @@ type LoginState =
     | 'GET_A_CODE_2'
     | 'REWARDS_ANON_PAGE'
     | 'FIDO_BRIDGE'
+    | 'IDENTITY_CONFIRM'
     | 'OTP_CODE_ENTRY'
     | 'UNKNOWN'
     | 'CHROMEWEBDATA_ERROR'
@@ -39,6 +41,7 @@ export class Login {
     totp2FALogin: TotpLogin
     codeLogin: CodeLogin
     recoveryLogin: RecoveryLogin
+    identityConfirmLogin: IdentityConfirmLogin
 
     private readonly selectors = {
         primaryButton: 'button[data-testid="primaryButton"]',
@@ -78,6 +81,7 @@ export class Login {
         this.totp2FALogin = new TotpLogin(this.bot)
         this.codeLogin = new CodeLogin(this.bot)
         this.recoveryLogin = new RecoveryLogin(this.bot)
+        this.identityConfirmLogin = new IdentityConfirmLogin(this.bot)
     }
 
     async login(page: Page, account: Account) {
@@ -112,7 +116,13 @@ export class Login {
                     this.bot.logger.info(this.bot.isMobile, 'LOGIN', `State transition: ${previousState} → ${state}`)
                 }
 
-                if (state === previousState && state !== 'LOGGED_IN' && state !== 'UNKNOWN') {
+                // IDENTITY_CONFIRM 要等人工/文件投递验证码，期间不能刷新页面（刷新会让验证码失效）
+                if (
+                    state === previousState &&
+                    state !== 'LOGGED_IN' &&
+                    state !== 'UNKNOWN' &&
+                    state !== 'IDENTITY_CONFIRM'
+                ) {
                     sameStateCount++
                     this.bot.logger.debug(
                         this.bot.isMobile,
@@ -180,6 +190,14 @@ export class Login {
         if (isLocked) {
             this.bot.logger.debug(this.bot.isMobile, 'DETECT-STATE', 'Account locked selector found')
             return 'ACCOUNT_LOCKED'
+        }
+
+        // 微软风控页：新 IP / 新设备首次登录时，密码正确也会被拦到这里要求辅助邮箱验证码。
+        // 必须先识别出来，否则一直是 UNKNOWN，40 轮后报 Login timeout
+        // （见 memory/identity-confirm-risk.md）
+        if (/identity\/confirm/i.test(url.pathname)) {
+            this.bot.logger.debug(this.bot.isMobile, 'DETECT-STATE', 'Identity confirm (risk control) page detected')
+            return 'IDENTITY_CONFIRM'
         }
 
         // 被强制弹到 Passkey/FIDO 桥接页时（"Signing in with your passkey..."），
@@ -392,6 +410,21 @@ export class Login {
                 return true
             }
 
+            case 'IDENTITY_CONFIRM': {
+                // 微软风控页：密码已通过，但要求辅助邮箱验证码。
+                // 处理逻辑见 methods/IdentityConfirmLogin.ts
+                this.bot.logger.info(this.bot.isMobile, 'LOGIN', '风控页需要辅助邮箱验证码，开始处理')
+                const result = await this.identityConfirmLogin.handle(page, account)
+                if (result === 'error') {
+                    throw new Error('Identity confirm (risk control) verification failed')
+                }
+                await page.waitForLoadState('networkidle', { timeout: 10000 }).catch(() => {
+                    this.bot.logger.debug(this.bot.isMobile, 'LOGIN', 'Network idle timeout after identity confirm')
+                })
+                await this.bot.utils.wait(2000)
+                return true
+            }
+
             case 'EMAIL_INPUT': {
                 this.bot.logger.info(this.bot.isMobile, 'LOGIN', 'Entering email')
                 await this.emailLogin.enterEmail(page, account.email)
@@ -490,7 +523,7 @@ export class Login {
                     this.bot.logger.debug(this.bot.isMobile, 'LOGIN', 'Network idle timeout after primary button click')
                 })
                 this.bot.logger.info(this.bot.isMobile, 'LOGIN', 'Initiating code login handler')
-                await this.codeLogin.handle(page)
+                await this.codeLogin.handle(page, account)
                 this.bot.logger.info(this.bot.isMobile, 'LOGIN', 'Code login handler completed successfully')
                 return true
             }
@@ -522,7 +555,7 @@ export class Login {
                     this.bot.logger.debug(this.bot.isMobile, 'LOGIN', 'Network idle timeout after email icon click')
                 })
                 this.bot.logger.info(this.bot.isMobile, 'LOGIN', 'Initiating code login handler')
-                await this.codeLogin.handle(page)
+                await this.codeLogin.handle(page, account)
                 this.bot.logger.info(this.bot.isMobile, 'LOGIN', 'Code login handler completed successfully')
                 return true
             }
