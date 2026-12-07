@@ -30,6 +30,7 @@ type LoginState =
     | 'GET_A_CODE_2'
     | 'REWARDS_ANON_PAGE'
     | 'FIDO_BRIDGE'
+    | 'PASSKEY_ENROLL'
     | 'IDENTITY_CONFIRM'
     | 'OTP_CODE_ENTRY'
     | 'UNKNOWN'
@@ -74,6 +75,12 @@ export class Login {
         // 新版 KMSI 页面的按钮没有 #idSIButton9，只能按文字点
         kmsiYesButton: 'button:has-text("Yes")'
     } as const
+
+    // 可选：强制走「邮箱验证码」登录，完全跳过密码输入。
+    // 用途：微软对某些账号返回 "Password sign-in isn't available. Try another method."
+    // 或 "too many times" 时，密码通道被临时封禁，只能用验证码登录拿 session。
+    // 启用：export MS_REWARDS_FORCE_EMAIL_CODE=1
+    private readonly forceEmailCode = /^(1|true|yes)$/i.test((process.env.MS_REWARDS_FORCE_EMAIL_CODE ?? "").trim())
 
     constructor(private bot: MicrosoftRewardsBot) {
         this.emailLogin = new EmailLogin(this.bot)
@@ -200,6 +207,14 @@ export class Login {
             return 'IDENTITY_CONFIRM'
         }
 
+        // Passkey 注册引导页（account.live.com/interrupt/passkey/enroll）：
+        // 验证码通过后微软会推这个页面让人注册 passkey。它同样带 identityBanner + primaryButton，
+        // 若不先拦下来会被下面的兜底启发式误判成 GET_A_CODE，导致反复发码死循环。
+        if (/interrupt\/passkey/i.test(url.pathname) || /passkey\/enroll/i.test(url.pathname)) {
+            this.bot.logger.debug(this.bot.isMobile, 'DETECT-STATE', 'Passkey enroll page detected')
+            return 'PASSKEY_ENROLL'
+        }
+
         // 被强制弹到 Passkey/FIDO 桥接页时（"Signing in with your passkey..."），
         // 用 URL 里的 cancelUrl 退回，回到正常的登录选项（见 memory/troubleshooting.md #8）
         if (/bridge\/fido|\/fido\/get/i.test(url.pathname)) {
@@ -301,6 +316,7 @@ export class Login {
 
         const priorities: LoginState[] = [
             'ACCOUNT_LOCKED',
+            'PASSKEY_ENROLL',
             'PASSKEY_VIDEO',
             'PASSKEY_ERROR',
             'KMSI_PROMPT',
@@ -381,6 +397,32 @@ export class Login {
                 return true
             }
 
+            case 'PASSKEY_ENROLL': {
+                // Passkey 注册引导页：一律跳过，绝不注册（注册会改变账号登录方式）
+                this.bot.logger.info(this.bot.isMobile, 'LOGIN', 'Passkey enroll page — skipping')
+                const skipped =
+                    (await this.bot.browser.utils.ghostClick(page, 'button:has-text("Skip for now")')) ||
+                    (await this.bot.browser.utils.ghostClick(page, 'button:has-text("Skip")')) ||
+                    (await this.bot.browser.utils.ghostClick(page, 'a:has-text("Skip for now")')) ||
+                    (await this.bot.browser.utils.ghostClick(page, '[role="button"]:has-text("Skip")')) ||
+                    (await this.bot.browser.utils.ghostClick(page, 'button:has-text("Not now")')) ||
+                    (await this.bot.browser.utils.ghostClick(page, this.selectors.secondaryButton))
+                this.bot.logger.info(this.bot.isMobile, 'LOGIN', `Passkey enroll skipped: ${skipped}`)
+                await page.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => {})
+                await this.bot.utils.wait(2000)
+                if (!skipped) {
+                    // 找不到跳过按钮时退回登录入口重新走，避免卡死
+                    await page
+                        .goto('https://rewards.bing.com/createuser?idru=%2F&userScenarioId=anonsignin', {
+                            waitUntil: 'domcontentloaded',
+                            timeout: 20000
+                        })
+                        .catch(() => {})
+                    await this.bot.utils.wait(2000)
+                }
+                return true
+            }
+
             case 'FIDO_BRIDGE': {
                 // "Signing in with your passkey..." 桥接页：用 cancelUrl 退回正常登录选项
                 this.bot.logger.info(this.bot.isMobile, 'LOGIN', 'Passkey/FIDO bridge page — falling back')
@@ -436,6 +478,32 @@ export class Login {
             }
 
             case 'PASSWORD_INPUT': {
+                if (this.forceEmailCode) {
+                    // 强制验证码模式却落到密码页：说明微软把密码表单也渲染出来了，
+                    // 此时绝不能输密码（会再次触发 "too many times"），改为点「其他登录方式」。
+                    this.bot.logger.warn(
+                        this.bot.isMobile,
+                        'LOGIN',
+                        'FORCE-EMAIL-CODE: on password page, switching to another sign-in method'
+                    )
+                    const switched =
+                        (await this.bot.browser.utils.ghostClick(page, this.selectors.otherWaysToSignIn)) ||
+                        (await this.bot.browser.utils.ghostClick(
+                            page,
+                            '[role="button"]:has-text("Other ways to sign in"), a:has-text("Other ways")'
+                        ))
+                    if (switched) {
+                        await page.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => {})
+                        await this.bot.utils.wait(1500)
+                        return true
+                    }
+                    this.bot.logger.warn(
+                        this.bot.isMobile,
+                        'LOGIN',
+                        'FORCE-EMAIL-CODE: could not switch away from password page'
+                    )
+                    return false
+                }
                 this.bot.logger.info(this.bot.isMobile, 'LOGIN', 'Entering password')
                 await this.emailLogin.enterPassword(page, account.password)
                 await page.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => {
@@ -446,6 +514,36 @@ export class Login {
             }
 
             case 'GET_A_CODE': {
+                // 强制验证码模式：不点 "Use your password"，直接在「获取验证码」页点主按钮，
+                // 让微软把 6 位码发到账号邮箱，然后交给 CodeLogin 读文件投递。
+                if (this.forceEmailCode) {
+                    this.bot.logger.info(
+                        this.bot.isMobile,
+                        'LOGIN',
+                        'FORCE-EMAIL-CODE enabled — skipping password, sending code to email'
+                    )
+                    const sent =
+                        (await this.bot.browser.utils.ghostClick(page, this.selectors.primaryButton)) ||
+                        (await this.bot.browser.utils.ghostClick(
+                            page,
+                            'button:has-text("Email code"), button:has-text("Send code")'
+                        ))
+                    if (sent) {
+                        this.bot.logger.info(this.bot.isMobile, 'LOGIN', 'Code request submitted')
+                        await page.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => {})
+                        await this.bot.utils.wait(1500)
+                        this.bot.logger.info(this.bot.isMobile, 'LOGIN', 'Initiating code login handler')
+                        await this.codeLogin.handle(page, account)
+                        this.bot.logger.info(this.bot.isMobile, 'LOGIN', 'Code login handler completed')
+                        return true
+                    }
+                    this.bot.logger.warn(
+                        this.bot.isMobile,
+                        'LOGIN',
+                        'FORCE-EMAIL-CODE: no primary button found, falling back to password path'
+                    )
+                }
+
                 this.bot.logger.info(this.bot.isMobile, 'LOGIN', 'Attempting to bypass "Get code" page')
 
                 // 0) 新版页面自带 “Use your password” 链接，优先点它（最省事、最可靠）
@@ -606,6 +704,21 @@ export class Login {
             }
 
             case 'SIGN_IN_ANOTHER_WAY': {
+                // 强制验证码模式：这里要选「邮箱验证码」而不是「密码」
+                if (this.forceEmailCode) {
+                    this.bot.logger.info(
+                        this.bot.isMobile,
+                        'LOGIN',
+                        'FORCE-EMAIL-CODE: selecting email code option instead of password'
+                    )
+                    const picked =
+                        (await this.bot.browser.utils.ghostClick(page, this.selectors.emailIcon)) ||
+                        (await this.bot.browser.utils.ghostClick(page, this.selectors.emailIconOld))
+                    this.bot.logger.info(this.bot.isMobile, 'LOGIN', `Email code option selected: ${picked}`)
+                    await page.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => {})
+                    await this.bot.utils.wait(1500)
+                    return true
+                }
                 this.bot.logger.info(this.bot.isMobile, 'LOGIN', 'Selecting "Use my password"')
                 await this.bot.browser.utils.ghostClick(page, this.selectors.passwordIcon)
                 await page.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => {
