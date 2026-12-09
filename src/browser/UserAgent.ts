@@ -41,6 +41,38 @@ export class UserAgentManager {
         return { userAgent: uaTemplate, userAgentMetadata: uaMetadata }
     }
 
+    /**
+     * 按「里程碑号」查该版本对应的真实 Chromium build 号（如 158 → 158.0.8127.109）。
+     *
+     * 为什么需要它：`sec-ch-ua-full-version-list` 里的 Chromium 段是精确版本号，
+     * 而 UA 里的 Chrome 段是削平的 `{major}.0.0.0`。为了既保证「主版本与 Edge 一致」、
+     * 又让 full-version-list 不显得全是 0，这里去 chromiumdash 查一次。
+     *
+     * 失败不抛错：拿不到就退回 `{major}.0.0.0`，只是精确度差一点，绝不能让整个登录挂掉。
+     */
+    private async getChromiumVersionByMilestone(milestone: string, isMobile: boolean): Promise<string | null> {
+        try {
+            const request = {
+                url: `https://chromiumdash.appspot.com/fetch_releases?channel=Stable&platform=Windows&milestone=${milestone}&num=1`,
+                method: 'GET',
+                headers: { 'Content-Type': 'application/json' },
+                timeout: 8000
+            }
+            const response = await axios(request)
+            const data = response.data as Array<{ milestone: number; version: string }>
+            const hit = Array.isArray(data) ? data.find(x => String(x.milestone) === String(milestone)) : undefined
+            if (hit?.version && hit.version.startsWith(`${milestone}.`)) return hit.version
+            return null
+        } catch (error) {
+            this.bot.logger.debug(
+                isMobile,
+                'USERAGENT-CHROMIUM-VERSION',
+                `按里程碑查 Chromium 版本失败，回退到 {major}.0.0.0: ${error instanceof Error ? error.message : String(error)}`
+            )
+            return null
+        }
+    }
+
     async getChromeVersion(isMobile: boolean): Promise<string> {
         try {
             const request = {
@@ -105,18 +137,25 @@ export class UserAgentManager {
         const edgeVersion = isMobile ? versions.android : (versions.windows as string)
         const edgeMajorVersion = edgeVersion?.split('.')[0]
 
-        const chromeVersion = await this.getChromeVersion(isMobile)
-        const chromeMajorVersion = chromeVersion?.split('.')[0]
+        // Chromium 版本必须由 Edge 主版本推导，不能另取 Chrome 稳定版接口。
+        // 原因：真实 Edge 的 UA 里 Chromium 主版本恒等于 Edge 主版本
+        // （Edge 158 内核就是 Chromium 158.x），而 googlechromelabs 的 Chrome 稳定版
+        // 常常比 Edge 快一个大版本，两者拼接会造出真实世界不存在的组合
+        // （2026-12-09 实测：Edg/158.0.4370.61 配 Chrome/159.0.0.0）。
+        const chromeMajorVersion = edgeMajorVersion
         const chromeReducedVersion = `${chromeMajorVersion}.0.0.0`
+        // full-version-list 里想要精确 build 号；查不到就用削平值，绝不影响登录
+        const chromeFullVersion =
+            (await this.getChromiumVersionByMilestone(chromeMajorVersion ?? '', isMobile)) ?? chromeReducedVersion
 
         return {
             not_a_brand_version: `${UserAgentManager.NOT_A_BRAND_VERSION}.0.0.0`,
             not_a_brand_major_version: UserAgentManager.NOT_A_BRAND_VERSION,
             edge_version: edgeVersion as string,
             edge_major_version: edgeMajorVersion as string,
-            chrome_version: chromeVersion as string,
+            chrome_version: chromeFullVersion,
             chrome_major_version: chromeMajorVersion as string,
-            chrome_reduced_version: chromeReducedVersion as string
+            chrome_reduced_version: chromeReducedVersion
         }
     }
 
