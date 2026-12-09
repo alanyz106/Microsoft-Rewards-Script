@@ -79,8 +79,20 @@ export class Login {
     // 可选：强制走「邮箱验证码」登录，完全跳过密码输入。
     // 用途：微软对某些账号返回 "Password sign-in isn't available. Try another method."
     // 或 "too many times" 时，密码通道被临时封禁，只能用验证码登录拿 session。
-    // 启用：export MS_REWARDS_FORCE_EMAIL_CODE=1
-    private readonly forceEmailCode = /^(1|true|yes)$/i.test((process.env.MS_REWARDS_FORCE_EMAIL_CODE ?? "").trim())
+    //
+    // 两种启用方式：
+    //   1) export MS_REWARDS_FORCE_EMAIL_CODE=1  —— 全局，对本次运行的所有账号生效；
+    //   2) 账号密码留空（.env 里 ACCOUNT_N_PASSWORD 给空值）—— **只对该账号生效**。
+    // 第 2 种是 2026-12-09 用户要的「不设密码、纯邮箱验证码」账号的用法：
+    // 那种号根本没设过密码，密码页永远过不去，只能走验证码。
+    private readonly forceEmailCodeEnv = /^(1|true|yes)$/i.test(
+        (process.env.MS_REWARDS_FORCE_EMAIL_CODE ?? "").trim()
+    )
+
+    /** 该账号是否只走邮箱验证码登录：全局开关打开，或账号自身没有密码 */
+    private emailCodeOnly(account?: Account): boolean {
+        return this.forceEmailCodeEnv || !(account?.password ?? "").trim()
+    }
 
     constructor(private bot: MicrosoftRewardsBot) {
         this.emailLogin = new EmailLogin(this.bot)
@@ -478,9 +490,10 @@ export class Login {
             }
 
             case 'PASSWORD_INPUT': {
-                if (this.forceEmailCode) {
+                if (this.emailCodeOnly(account)) {
                     // 强制验证码模式却落到密码页：说明微软把密码表单也渲染出来了，
-                    // 此时绝不能输密码（会再次触发 "too many times"），改为点「其他登录方式」。
+                    // 此时绝不能输密码（无密码账号会直接报错 / 有密码账号会再触发 "too many times"），
+                    // 改为点「其他登录方式」。
                     this.bot.logger.warn(
                         this.bot.isMobile,
                         'LOGIN',
@@ -516,7 +529,7 @@ export class Login {
             case 'GET_A_CODE': {
                 // 强制验证码模式：不点 "Use your password"，直接在「获取验证码」页点主按钮，
                 // 让微软把 6 位码发到账号邮箱，然后交给 CodeLogin 读文件投递。
-                if (this.forceEmailCode) {
+                if (this.emailCodeOnly(account)) {
                     this.bot.logger.info(
                         this.bot.isMobile,
                         'LOGIN',
@@ -540,8 +553,20 @@ export class Login {
                     this.bot.logger.warn(
                         this.bot.isMobile,
                         'LOGIN',
-                        'FORCE-EMAIL-CODE: no primary button found, falling back to password path'
+                        'FORCE-EMAIL-CODE: no primary button found'
                     )
+                    if (this.emailCodeOnly(account)) {
+                        // 无密码账号绝不能退回密码路径（"Use your password" 会把流程带进死胡同），
+                        // 交给状态机下一轮重新识别（通常是 GET_A_CODE / SIGN_IN_ANOTHER_WAY_EMAIL）。
+                        this.bot.logger.warn(
+                            this.bot.isMobile,
+                            'LOGIN',
+                            'FORCE-EMAIL-CODE: 账号未配置密码，跳过密码兜底，等待页面重定向'
+                        )
+                        await page.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => {})
+                        await this.bot.utils.wait(2000)
+                        return true
+                    }
                 }
 
                 this.bot.logger.info(this.bot.isMobile, 'LOGIN', 'Attempting to bypass "Get code" page')
@@ -705,7 +730,7 @@ export class Login {
 
             case 'SIGN_IN_ANOTHER_WAY': {
                 // 强制验证码模式：这里要选「邮箱验证码」而不是「密码」
-                if (this.forceEmailCode) {
+                if (this.emailCodeOnly(account)) {
                     this.bot.logger.info(
                         this.bot.isMobile,
                         'LOGIN',
